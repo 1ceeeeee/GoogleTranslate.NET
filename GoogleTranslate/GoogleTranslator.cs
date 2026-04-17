@@ -1,12 +1,14 @@
 ﻿#region
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Net;
+using System.Net.Http;
 using System.Text;
+using System.Threading.Tasks;
 using System.Web;
 using Newtonsoft.Json.Linq;
 
@@ -18,7 +20,7 @@ namespace GoogleTranslate;
 
 // https://github.com/lushan88a/google_trans_new
 // https://kovatch.medium.com/deciphering-google-batchexecute-74991e4e446c
-public class GoogleTranslator
+public class GoogleTranslator : IDisposable
 {
     private const string URLBase = "https://translate.google.";
     private const string URLExt = "/_/TranslateWebserverUi/data/batchexecute";
@@ -28,8 +30,10 @@ public class GoogleTranslator
     private readonly int _timeout;
     private readonly string _url;
     private readonly string _urlSuffix;
+    private readonly HttpClient _httpClient;
+    private bool _disposed;
 
-    public Dictionary<TranslationParams, List<string>> Cache;
+    private readonly ConcurrentDictionary<TranslationParams, List<string>> _cache;
 
     /// <summary>
     ///     Initializes a new instance of the <see cref="GoogleTranslator" /> class.
@@ -42,7 +46,21 @@ public class GoogleTranslator
         _urlSuffix = urlSuffix;
         _url = URLBase + _urlSuffix + URLExt;
         _timeout = timeout;
-        Cache = new Dictionary<TranslationParams, List<string>>();
+        _cache = new ConcurrentDictionary<TranslationParams, List<string>>();
+        
+        var handler = new HttpClientHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
+        };
+        
+        _httpClient = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromMilliseconds(timeout)
+        };
+        
+        _httpClient.DefaultRequestHeaders.Add("User-Agent", 
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/47.0.2526.106 Safari/537.36");
+        _httpClient.DefaultRequestHeaders.Add("Referer", $"{URLBase}{_urlSuffix}/");
     }
 
     // https://kovatch.medium.com/deciphering-google-batchexecute-74991e4e446c
@@ -72,44 +90,20 @@ public class GoogleTranslator
     /// <param name="srcLang"></param>
     /// <returns></returns>
     /// <exception cref="Exception"></exception>
-    public List<string> Translate(string text, string tgtLang = "auto", string srcLang = "auto")
+    public async Task<List<string>> TranslateAsync(string text, string tgtLang = "auto", string srcLang = "auto")
     {
-        List<string> translations = new();
+        var translations = new List<string>();
 
         if (text.Length >= 5000) throw new Exception("Warning: Can only detect less than 5000 characters");
 
         if (text.Length == 0) throw new Exception("Empty Input");
 
         string freq = PackageRPC(text, srcLang, tgtLang);
-        byte[] bytes = Encoding.ASCII.GetBytes(freq);
+        var content = new StringContent(freq, Encoding.UTF8, "application/x-www-form-urlencoded");
 
-
-#pragma warning disable SYSLIB0014
-        HttpWebRequest request = (HttpWebRequest) WebRequest.Create(_url);
-#pragma warning restore SYSLIB0014
-
-        request.Method = "POST";
-        request.Referer = $"{URLBase}{_urlSuffix}/";
-        request.UserAgent =
-            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/47.0.2526.106 Safari/537.36";
-        request.ContentType = "application/x-www-form-urlencoded;charset=utf-8";
-        request.ContentLength = bytes.Length;
-        request.Timeout = _timeout;
-
-        Stream requestStream = request.GetRequestStream();
-        requestStream.Write(bytes, 0, bytes.Length);
-        requestStream.Close();
-
-        HttpWebResponse response = (HttpWebResponse) request.GetResponse();
-
-        Stream responseStream = response.GetResponseStream();
-
-        StreamReader reader = new(responseStream, Encoding.Default);
-        string result = reader.ReadToEnd();
-        reader.Close();
-        responseStream.Close();
-        response.Close();
-
+        HttpResponseMessage response = await _httpClient.PostAsync(_url, content);
+        
+        string result = await response.Content.ReadAsStringAsync();
 
         List<string> arr = result.Split('\n').ToList();
 
@@ -143,13 +137,23 @@ public class GoogleTranslator
 
         TranslationParams translationParams = new() {Text = text, SrcLang = srcLang, TgtLang = tgtLang};
 
-        if (!Cache.ContainsKey(translationParams))
-        {
-            Cache.Add(translationParams, translations);
-        }
-
+        _cache.TryAdd(translationParams, translations);
 
         return translations;
+    }
+    
+    /// <summary>
+    ///     Translates the specified text.
+    ///     A list of known supported languages can be found in <see cref="Constants.Languages"/>.
+    /// </summary>
+    /// <param name="text"></param>
+    /// <param name="tgtLang"></param>
+    /// <param name="srcLang"></param>
+    /// <returns></returns>
+    /// <exception cref="Exception"></exception>
+    public List<string> Translate(string text, string tgtLang = "auto", string srcLang = "auto")
+    {
+        return TranslateAsync(text, tgtLang, srcLang).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -164,19 +168,89 @@ public class GoogleTranslator
     {
         TranslationParams translationParams = new() {Text = text, SrcLang = srcLang, TgtLang = tgtLang};
 
-        if (Cache.ContainsKey(translationParams))
+        if (_cache.TryGetValue(translationParams, out var cached))
         {
-            return Cache[translationParams];
+            return cached;
         }
 
         return Translate(text, tgtLang, srcLang);
     }
+    
+    /// <summary>
+    ///     Translates the specified text or retrieves it from Cache asynchronously.
+    ///     A list of known supported languages can be found in <see cref="Constants.Languages"/>.
+    /// </summary>
+    /// <param name="text"></param>
+    /// <param name="tgtLang"></param>
+    /// <param name="srcLang"></param>
+    /// <returns></returns>
+    public async Task<List<string>> TranslateFromCacheOrNewAsync(string text, string tgtLang = "auto", string srcLang = "auto")
+    {
+        TranslationParams translationParams = new() {Text = text, SrcLang = srcLang, TgtLang = tgtLang};
 
-    public struct TranslationParams
+        if (_cache.TryGetValue(translationParams, out var cached))
+        {
+            return cached;
+        }
+
+        return await TranslateAsync(text, tgtLang, srcLang);
+    }
+    
+    /// <summary>
+    ///     Gets the cache dictionary.
+    /// </summary>
+    public IReadOnlyDictionary<TranslationParams, List<string>> Cache => _cache;
+    
+    /// <summary>
+    ///     Disposes the HttpClient
+    /// </summary>
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _httpClient?.Dispose();
+            _disposed = true;
+        }
+        
+        GC.SuppressFinalize(this);
+    }
+
+    public readonly struct TranslationParams : IEquatable<TranslationParams>
     {
         public string Text;
         public string TgtLang;
         public string SrcLang;
+        
+        public bool Equals(TranslationParams other)
+        {
+            return Text == other.Text && TgtLang == other.TgtLang && SrcLang == other.SrcLang;
+        }
+
+        public override bool Equals(object? obj)
+        {
+            return obj is TranslationParams other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hashCode = Text?.GetHashCode() ?? 0;
+                hashCode = (hashCode * 397) ^ (TgtLang?.GetHashCode() ?? 0);
+                hashCode = (hashCode * 397) ^ (SrcLang?.GetHashCode() ?? 0);
+                return hashCode;
+            }
+        }
+
+        public static bool operator ==(TranslationParams left, TranslationParams right)
+        {
+            return left.Equals(right);
+        }
+
+        public static bool operator !=(TranslationParams left, TranslationParams right)
+        {
+            return !left.Equals(right);
+        }
     }
 }
 
